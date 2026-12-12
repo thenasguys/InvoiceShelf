@@ -1,0 +1,40 @@
+name: Auth localization verification
+on:
+  push:
+    branches: [test/auth-localization-ci]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: npm install --global pnpm@11.6.0
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:auth-locale
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm build
+      - run: pnpm build:client
+  translation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: bcmath, curl, dom, gd, imagick, json, mbstring, pdo, pdo_sqlite, sqlite3, zip
+          coverage: none
+      - run: php .github/scripts/clean-translations.php --check
+      - uses: ramsey/composer-install@v4
+      - run: php artisan test tests/Unit/SpaTranslationsTest.php tests/Unit/TranslationFilesTest.php tests/Feature/AppShellDirectionTest.php
