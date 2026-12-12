@@ -29,7 +29,7 @@ jobs:
         if: ${{ !cancelled() && steps.baseline.outcome == 'success' }}
         run: |
           set +e
-          pnpm --dir "$RUNNER_TEMP/auth-base" exec vue-tsc --noEmit --pretty false > "$RUNNER_TEMP/base-types.log" 2>&1
+          (cd "$RUNNER_TEMP/auth-base" && pnpm exec vue-tsc --noEmit --pretty false) > "$RUNNER_TEMP/base-types.log" 2>&1
           base_status=$?
           pnpm exec vue-tsc --noEmit --pretty false > "$RUNNER_TEMP/patch-types.log" 2>&1
           patch_status=$?
@@ -37,30 +37,14 @@ jobs:
           python3 - "$base_status" "$patch_status" <<'PY'
           import collections, os, pathlib, re, sys
           root = pathlib.Path(os.environ['RUNNER_TEMP'])
-          pattern = re.compile(r'^(.+?)\(\d+,\d+\): error (TS\d+: .+)
-  translation:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: shivammathur/setup-php@v2
-        with:
-          php-version: '8.5'
-          extensions: bcmath, curl, dom, gd, imagick, json, mbstring, pdo, pdo_sqlite, sqlite3, zip
-          coverage: none
-      - run: php .github/scripts/clean-translations.php --check
-      - uses: ramsey/composer-install@v4
-      - run: php artisan test tests/Unit/SpaTranslationsTest.php tests/Unit/TranslationFilesTest.php tests/Feature/AppShellDirectionTest.php
-)
+          pattern = re.compile(r'^(.+?)\(\d+,\d+\): error (TS\d+: .+)$')
           def read(name, status):
               lines = (root / name).read_text().splitlines()
               diagnostics = collections.Counter()
               for line in lines:
                   match = pattern.match(line)
                   if match:
-                      diagnostics[(match[1], match[2])] += 1
+                      diagnostics[(match[1], match[2].replace(str(root / 'auth-base'), '<checkout>').replace(os.getcwd(), '<checkout>'))] += 1
               if int(status) not in (0, 1, 2) or (int(status) != 0 and not diagnostics):
                   print('\n'.join(lines[-30:]))
                   raise SystemExit('TypeScript did not complete with recognizable diagnostics')
