@@ -111,3 +111,114 @@ jobs:
       - run: php .github/scripts/clean-translations.php --check
       - uses: ramsey/composer-install@v4
       - run: php artisan test tests/Unit/SpaTranslationsTest.php tests/Unit/TranslationFilesTest.php tests/Feature/AppShellDirectionTest.php
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: npm install --global pnpm@11.6.0
+      - name: Backport to the released alpha.18
+        run: |
+          set -eu
+          base=59a418750d0869542a9ddc09d04d095de53a8257
+          patch=9616f5270b430f9fc818506503805fd698eaa13c
+          work="$RUNNER_TEMP/auth-alpha18"
+          git worktree add --detach "$work" 74a003eff27fda5793cd58e3c64cb5b12d055867
+          git diff --binary "$base" "$patch" -- resources/scripts resources/views/app.blade.php config/invoiceshelf.php > "$RUNNER_TEMP/auth.patch"
+          git -C "$work" apply --check "$RUNNER_TEMP/auth.patch"
+          git -C "$work" apply "$RUNNER_TEMP/auth.patch"
+          python3 - "$work" "$base" "$patch" <<'PY'
+          import json, pathlib, subprocess, sys
+          work, base, patch = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+          def read(ref, lang):
+              return json.loads(subprocess.check_output(['git', 'show', f'{ref}:lang/{lang}.json']))
+          for lang in ('de', 'en'):
+              path = work / 'lang' / f'{lang}.json'
+              live = json.loads(path.read_text())
+              original, changed = read(base, lang), read(patch, lang)
+              # Use the merged German translation for existing alpha.18 keys,
+              # but do not import new unrelated keys from the development branch.
+              if lang == 'de':
+                  english = read('74a003eff27fda5793cd58e3c64cb5b12d055867', 'en')
+                  def improve(current, source, english):
+                      for key, value in english.items():
+                          new = source.get(key)
+                          if isinstance(value, dict) and isinstance(new, dict):
+                              if isinstance(current.get(key), dict):
+                                  improve(current[key], new, value)
+                          elif isinstance(new, str) and (key not in current or current[key] == value):
+                              current[key] = new
+                  improve(live, original, english)
+              added = 0
+              for section in ('login', 'general'):
+                  for key, value in changed[section].items():
+                      if key not in original[section]:
+                          live[section][key] = value
+                          added += 1
+              assert added == 19
+              path.write_text(json.dumps(live, ensure_ascii=False, indent=2) + '\n')
+          PY
+          (cd "$work" && pnpm install --frozen-lockfile && pnpm build)
+          ctx="$RUNNER_TEMP/auth-image"
+          mkdir -p "$ctx/overlay/public"
+          git diff --name-only "$base" "$patch" | while IFS= read -r p; do
+            case "$p" in config/invoiceshelf.php|lang/en.json|lang/de.json|resources/scripts/*|resources/views/app.blade.php)
+              mkdir -p "$ctx/overlay/$(dirname "$p")"
+              cp "$work/$p" "$ctx/overlay/$p";;
+            esac
+          done
+          cp -a "$work/public/build" "$ctx/overlay/public/"
+          docker pull invoiceshelf/invoiceshelf:3.0.0-alpha.18
+          printf '%s\n' 'FROM invoiceshelf/invoiceshelf:3.0.0-alpha.18' 'COPY --chown=www-data:www-data overlay/ /var/www/html/' > "$ctx/Dockerfile"
+          docker build --network none -t auth-localization-smoke "$ctx"
+      - name: Start two isolated synthetic test installations
+        run: |
+          set -eu
+          test_password="Synthetic-$(openssl rand -hex 16)"
+          echo "::add-mask::$test_password"
+          echo "AUTH_TEST_PASSWORD=$test_password" >> "$GITHUB_ENV"
+          for variant in before after; do
+            if [ "$variant" = before ]; then image=invoiceshelf/invoiceshelf:3.0.0-alpha.18; port=18088; else image=auth-localization-smoke; port=18089; fi
+            docker run -d --name "auth-test-$variant" \
+              --volume "auth-test-$variant-storage:/var/www/html/storage" \
+              --env APP_NAME=InvoiceShelf \
+              --env APP_KEY="base64:$(openssl rand -base64 32)" \
+              --env APP_URL="http://127.0.0.1:$port" \
+              --env INVOICESHELF_DOTENV=false \
+              --env INVOICESHELF_MANAGED=true \
+              --env SCHEDULER_ENABLED=false \
+              --env MAIL_MAILER=log \
+              --publish "127.0.0.1:$port:8080" "$image"
+            for i in $(seq 1 60); do curl -fsS -o /dev/null "http://127.0.0.1:$port/up" && break; sleep 2; done
+            curl -fsS -o /dev/null "http://127.0.0.1:$port/up"
+            docker exec "auth-test-$variant" php artisan invoiceshelf:install \
+              --admin-email=smoke@example.com --admin-password="$test_password" \
+              --company="Synthetic Test Company" --currency=EUR --timezone=UTC --language=en --no-interaction
+          done
+      - name: Install Chromium and run real-browser checks
+        run: |
+          mkdir -p "$RUNNER_TEMP/auth-browser" "$RUNNER_TEMP/auth-screenshots"
+          npm install --prefix "$RUNNER_TEMP/auth-browser" --no-audit --no-fund playwright@1.58.2
+          cp .github/scripts/auth-browser-smoke.cjs "$RUNNER_TEMP/auth-browser/"
+          cd "$RUNNER_TEMP/auth-browser"
+          npx playwright install --with-deps chromium
+          node auth-browser-smoke.cjs
+      - name: Upload screenshots with English labels
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: auth-localization-screenshots
+          path: ${{ runner.temp }}/auth-screenshots
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Remove isolated test instances
+        if: always()
+        run: |
+          docker rm -f auth-test-before auth-test-after || true
+          docker volume rm auth-test-before-storage auth-test-after-storage || true
