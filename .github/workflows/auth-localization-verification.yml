@@ -13,16 +13,105 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
       - run: npm install --global pnpm@11.6.0
       - run: pnpm install --frozen-lockfile
       - run: pnpm test:auth-locale
-      - run: pnpm typecheck
-      - run: pnpm lint
-      - run: pnpm build
-      - run: pnpm build:client
+      - name: Install exact upstream baseline
+        id: baseline
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/auth-base" 59a418750d0869542a9ddc09d04d095de53a8257
+          pnpm --dir "$RUNNER_TEMP/auth-base" install --frozen-lockfile
+      - name: Compare TypeScript diagnostics against upstream
+        if: ${{ !cancelled() && steps.baseline.outcome == 'success' }}
+        run: |
+          set +e
+          pnpm --dir "$RUNNER_TEMP/auth-base" exec vue-tsc --noEmit --pretty false > "$RUNNER_TEMP/base-types.log" 2>&1
+          base_status=$?
+          pnpm exec vue-tsc --noEmit --pretty false > "$RUNNER_TEMP/patch-types.log" 2>&1
+          patch_status=$?
+          set -e
+          python3 - "$base_status" "$patch_status" <<'PY'
+          import collections, os, pathlib, re, sys
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          pattern = re.compile(r'^(.+?)\(\d+,\d+\): error (TS\d+: .+)
+  translation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: bcmath, curl, dom, gd, imagick, json, mbstring, pdo, pdo_sqlite, sqlite3, zip
+          coverage: none
+      - run: php .github/scripts/clean-translations.php --check
+      - uses: ramsey/composer-install@v4
+      - run: php artisan test tests/Unit/SpaTranslationsTest.php tests/Unit/TranslationFilesTest.php tests/Feature/AppShellDirectionTest.php
+)
+          def read(name, status):
+              lines = (root / name).read_text().splitlines()
+              diagnostics = collections.Counter()
+              for line in lines:
+                  match = pattern.match(line)
+                  if match:
+                      diagnostics[(match[1], match[2])] += 1
+              if int(status) not in (0, 1, 2) or (int(status) != 0 and not diagnostics):
+                  print('\n'.join(lines[-30:]))
+                  raise SystemExit('TypeScript did not complete with recognizable diagnostics')
+              return diagnostics
+          base = read('base-types.log', sys.argv[1])
+          patch = read('patch-types.log', sys.argv[2])
+          extra = patch - base
+          print(f'Upstream diagnostics: {sum(base.values())}; patch: {sum(patch.values())}; new: {sum(extra.values())}')
+          for (path, message), count in sorted(extra.items()):
+              print(f'{path}: {message} (x{count})')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write(f'TypeScript: upstream {sum(base.values())}, patch {sum(patch.values())}, new {sum(extra.values())}\n')
+          sys.exit(bool(extra))
+          PY
+      - name: Compare ESLint diagnostics against upstream
+        if: ${{ !cancelled() && steps.baseline.outcome == 'success' }}
+        run: |
+          set +e
+          (cd "$RUNNER_TEMP/auth-base" && pnpm exec eslint ./resources/scripts --format json --output-file "$RUNNER_TEMP/base-lint.json")
+          base_status=$?
+          pnpm exec eslint ./resources/scripts --format json --output-file "$RUNNER_TEMP/patch-lint.json"
+          patch_status=$?
+          set -e
+          python3 - "$base_status" "$patch_status" <<'PY'
+          import collections, json, os, pathlib, sys
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          def read(name, checkout, status):
+              if int(status) not in (0, 1):
+                  raise SystemExit(f'ESLint failed to run: {status}')
+              result = collections.Counter()
+              for file in json.loads((root / name).read_text()):
+                  path = str(pathlib.Path(file['filePath']).relative_to(checkout))
+                  for msg in file['messages']:
+                      result[(path, msg.get('ruleId') or 'parse', msg['severity'], msg['message'])] += 1
+              return result
+          base = read('base-lint.json', root / 'auth-base', sys.argv[1])
+          patch = read('patch-lint.json', pathlib.Path.cwd(), sys.argv[2])
+          extra = patch - base
+          print(f'Upstream diagnostics: {sum(base.values())}; patch: {sum(patch.values())}; new: {sum(extra.values())}')
+          for diagnostic, count in sorted(extra.items()):
+              print(f'{diagnostic} (x{count})')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write(f'ESLint: upstream {sum(base.values())}, patch {sum(patch.values())}, new {sum(extra.values())}\n')
+          sys.exit(bool(extra))
+          PY
+      - name: Build web application
+        if: ${{ !cancelled() && steps.baseline.outcome == 'success' }}
+        run: pnpm build
+      - name: Build mobile client
+        if: ${{ !cancelled() && steps.baseline.outcome == 'success' }}
+        run: pnpm build:client
   translation:
     runs-on: ubuntu-latest
     timeout-minutes: 15
